@@ -1,5 +1,3 @@
-import os
-import json
 import re
 import requests
 import random
@@ -7,13 +5,12 @@ from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 from datetime import datetime, timedelta, timezone
 from playwright.sync_api import sync_playwright
-import google.generativeai as genai
 
 
 # ==============================
 # 設定
 # ==============================
-DAM_URL = "https://suibo-kouho.suibou.pref.kochi.lg.jp/suibou/graph/model_dam_8.html?unq=12473017225"
+DAM_URL = "https://www.water.go.jp/mizu/ikeda/mizuinfo/dyn/html/p0001/10/p000101.html"
 
 # 本山町（固定座標）
 MOTOYAMA_LAT = 33.75
@@ -56,66 +53,65 @@ def get_weather_motoyama():
         return "本山町　天気不明"
 
 # ==============================
-# ダム画面スクショ
+# 水資源機構の公式速報値をテキストから取得
 # ==============================
-def take_dam_screenshot(wait_ms: int, out_png: str):
+def parse_sameura_rate(text: str) -> str:
+    import unicodedata
+    text = unicodedata.normalize("NFKC", text)
+    match = re.search(
+        r"早明浦ダム\s*利水貯水率\s*\[\s*速報値\s*\]\s*\(\s*%\s*\)\s*[:：|]?\s*(\d{1,3}(?:\.\d+)?)(?![\d.])",
+        text,
+    )
+    if not match:
+        raise ValueError("早明浦ダムの利水貯水率[速報値]が見つかりません")
+    rate = float(match.group(1))
+    if not 0 <= rate <= 100:
+        raise ValueError(f"貯水率が範囲外です: {rate}")
+    observed = re.search(
+        r"観測日時\s*[:：]?\s*(\d{4})年\s*(\d{1,2})月\s*(\d{1,2})日\s*(\d{1,2})時\s*(\d{1,2})分",
+        text,
+    )
+    if not observed:
+        raise ValueError("観測日時が見つかりません")
+    jst = timezone(timedelta(hours=9))
+    observation_time = datetime(*map(int, observed.groups()), tzinfo=jst)
+    age = datetime.now(jst) - observation_time
+    if age < -timedelta(minutes=10) or age > timedelta(hours=3):
+        raise ValueError(f"観測日時が現在時刻と一致しません: {observation_time}")
+    print(f"早明浦ダム 利水貯水率[速報値]: {rate}% / 観測日時: {observation_time}")
+    return f"{rate:.2f}"
+
+
+def get_sameura_rate():
+    last_error = None
     with sync_playwright() as p:
         browser = p.chromium.launch(
             headless=True,
             args=["--no-sandbox", "--disable-dev-shm-usage"],
         )
-        context = browser.new_context(
-            viewport={"width": 1400, "height": 900},
-            device_scale_factor=2,
-            locale="ja-JP",
-        )
-        page = context.new_page()
-        page.goto(DAM_URL, wait_until="networkidle", timeout=60000)
-        page.wait_for_timeout(wait_ms)
-        page.screenshot(path=out_png)
-        browser.close()
-
-# ==============================
-# Geminiで貯水率取得
-# ==============================
-def pick_model_name():
-    for m in genai.list_models():
-        if "generateContent" in getattr(m, "supported_generation_methods", []):
-            return m.name
-    raise RuntimeError("Gemini model not found")
-
-def read_rate_from_image(img_path: str, api_key: str) -> str:
-    genai.configure(api_key=api_key)
-    model = genai.GenerativeModel(
-        pick_model_name(),
-        generation_config={"temperature": 0, "max_output_tokens": 256},
-    )
-
-    img_file = genai.upload_file(path=img_path)
-    prompt = '画像から「貯水率(利水容量)」の数値だけをJSONで返す。{"rate": <number or null>}'
-    response = model.generate_content([prompt, img_file])
-    return response.text or ""
-
-def get_sameura_rate_with_ai():
-    api_key = os.environ.get("GEMINI_API_KEY")
-    if not api_key:
-        return "--"
-
-    for wait_ms, shot in [(4000, "shot1.png"), (12000, "shot2.png")]:
         try:
-            take_dam_screenshot(wait_ms, shot)
-            text = read_rate_from_image(shot, api_key)
-            m = re.search(r"\{.*\}", text)
-            if not m:
-                continue
-            data = json.loads(m.group(0))
-            r = data.get("rate")
-            if r is not None:
-                return f"{float(r):.2f}"
-        except Exception:
-            continue
+            page = browser.new_page(locale="ja-JP")
+            for attempt in range(3):
+                try:
+                    page.goto(DAM_URL, wait_until="domcontentloaded", timeout=60000)
+                    page.get_by_text("早明浦ダム利水貯水率[速報値]", exact=False).first.wait_for(timeout=15000)
+                except Exception as exc:
+                    last_error = exc
+                try:
+                    text = "\n".join(
+                        frame.locator("body").inner_text(timeout=10000)
+                        for frame in page.frames
+                    )
+                    return parse_sameura_rate(text)
+                except Exception as exc:
+                    last_error = exc
+                    print(f"貯水率取得失敗 ({attempt + 1}/3): {exc}", flush=True)
+                    if attempt < 2:
+                        page.wait_for_timeout(3000)
+        finally:
+            browser.close()
+    raise RuntimeError("公式速報値の取得に失敗しました。画像の更新を中止します。") from last_error
 
-    return "--"
 
 # ==============================
 # 背景：毎日ランダム固定
@@ -180,5 +176,5 @@ def create_image(rate: str, weather: str):
 # ==============================
 if __name__ == "__main__":
     weather = get_weather_motoyama()
-    rate = get_sameura_rate_with_ai()
+    rate = get_sameura_rate()
     create_image(rate, weather)
